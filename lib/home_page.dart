@@ -1,5 +1,9 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
 
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'completion_effect.dart';
 import 'edit_page.dart';
 import 'log_page.dart';
 import 'log_store.dart';
@@ -26,6 +30,11 @@ class _HomePageState extends State<HomePage> {
   String _query = '';
   bool _loaded = false;
 
+  /// "+1" 就地二级确认：记录当前已点过一次的条目 id 与自动取消计时器。
+  static const _armDuration = Duration(milliseconds: 3500);
+  String? _armedId;
+  Timer? _armTimer;
+
   @override
   void initState() {
     super.initState();
@@ -34,8 +43,17 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _armTimer?.cancel();
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _clearArmed() {
+    _armTimer?.cancel();
+    _armTimer = null;
+    if (_armedId != null) {
+      setState(() => _armedId = null);
+    }
   }
 
   Future<void> _load() async {
@@ -62,19 +80,22 @@ class _HomePageState extends State<HomePage> {
       if (query.isEmpty) return true;
       return item.title.toLowerCase().contains(query);
     }).toList()
-      // 组内按 sortKey 降序：新建/状态变更置顶，拖动后保持手动顺序；
-      // 编辑与 ±1 不碰 sortKey，所以顺序永远不跳。
-      ..sort((a, b) => b.sortKey.compareTo(a.sortKey));
+      // 置顶的永远在前，同区内按 sortKey 降序。
+      ..sort(compareWorkItems);
   }
 
   Future<void> _openEditor({WorkItem? existing}) async {
+    _clearArmed();
     // 编辑前留一份快照，用于生成差异日志。
     final before = existing == null
         ? null
-        : (title: existing.title,
+        : (
+            title: existing.title,
             current: existing.current,
             total: existing.total,
-            status: existing.status);
+            status: existing.status,
+            pinned: existing.pinned,
+          );
 
     final outcome = await showDialog<({WorkItem item, bool delete})>(
       context: context,
@@ -88,6 +109,9 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final result = outcome.item;
+    if (result.status != WorkStatus.inProgress) {
+      result.pinned = false;
+    }
 
     setState(() {
       final index = _items.indexWhere((e) => e.id == result.id);
@@ -96,18 +120,22 @@ class _HomePageState extends State<HomePage> {
       } else {
         _items.add(result);
       }
+      // 状态变更或新置顶 → 跳到所在区域顶部；其它改动不动顺序。
+      if (before != null &&
+          (before.status != result.status ||
+              (!before.pinned && result.pinned))) {
+        result.sortKey = DateTime.now().millisecondsSinceEpoch.toDouble();
+      }
     });
-
-    // 状态变更 → 跳到新分组顶部；其它改动不动顺序。
-    if (before != null && before.status != result.status) {
-      result.sortKey = DateTime.now().millisecondsSinceEpoch.toDouble();
-    }
 
     if (before == null) {
       // 状态非默认时记下来，导入时才能还原创建时的状态。
       final statusNote =
           result.status == WorkStatus.inProgress ? '' : '（状态 ${result.status.label}）';
       _log('创建了《${result.title}》${result.progressText}$statusNote');
+      if (result.pinned) {
+        _log('置顶了《${result.title}》');
+      }
     } else {
       final changes = <String>[
         if (before.title != result.title)
@@ -118,6 +146,8 @@ class _HomePageState extends State<HomePage> {
           '总共 ${WorkItem.fmt(before.total)} → ${WorkItem.fmt(result.total)}',
         if (before.status != result.status)
           '状态 ${before.status.label} → ${result.status.label}',
+        if (before.pinned != result.pinned)
+          result.pinned ? '置顶' : '取消置顶',
       ];
       if (changes.isEmpty) {
         _log('查看了《${result.title}》（无改动）');
@@ -126,6 +156,53 @@ class _HomePageState extends State<HomePage> {
       }
     }
     await _persist();
+
+    final justFinished = result.status == WorkStatus.finished &&
+        (before == null || before.status != WorkStatus.finished);
+    if (justFinished && mounted) {
+      showCompletionEffect(
+        context,
+        title: result.title,
+        progressText: result.progressText,
+      );
+    }
+  }
+
+  void _onTapAdd(WorkItem item) {
+    if (item.total > 0 && item.current >= item.total) return;
+    if (_armedId == item.id) {
+      _armTimer?.cancel();
+      _armTimer = null;
+      setState(() => _armedId = null);
+      HapticFeedback.mediumImpact();
+      _bump(item, 1);
+      return;
+    }
+
+    _armTimer?.cancel();
+    HapticFeedback.selectionClick();
+    setState(() => _armedId = item.id);
+    _armTimer = Timer(_armDuration, () {
+      if (mounted && _armedId == item.id) {
+        setState(() => _armedId = null);
+      }
+    });
+  }
+
+  void _togglePin(WorkItem item) {
+    if (item.status != WorkStatus.inProgress) return;
+    _clearArmed();
+    final nextPinned = !item.pinned;
+    HapticFeedback.selectionClick();
+    setState(() {
+      item.pinned = nextPinned;
+      item.updatedAt = DateTime.now();
+      if (nextPinned) {
+        item.sortKey = DateTime.now().millisecondsSinceEpoch.toDouble();
+      }
+    });
+    _log(nextPinned ? '置顶了《${item.title}》' : '取消置顶了《${item.title}》');
+    _persist();
   }
 
   void _bump(WorkItem item, double delta) {
@@ -136,14 +213,17 @@ class _HomePageState extends State<HomePage> {
     if (next == before) return;
 
     var statusNote = '';
+    var justFinished = false;
     setState(() {
       item.current = next;
       item.updatedAt = DateTime.now();
       if (item.total > 0 && next >= item.total) {
         if (item.status != WorkStatus.finished) {
           item.status = WorkStatus.finished;
+          item.pinned = false;
           item.sortKey = DateTime.now().millisecondsSinceEpoch.toDouble();
           statusNote = '，状态变为已完成';
+          justFinished = true;
         }
       } else if (item.status == WorkStatus.finished) {
         item.status = WorkStatus.inProgress;
@@ -153,10 +233,19 @@ class _HomePageState extends State<HomePage> {
     });
     _log('在《${item.title}》上标记了进度 ${item.progressText}$statusNote');
     _persist();
+
+    if (justFinished && mounted) {
+      showCompletionEffect(
+        context,
+        title: item.title,
+        progressText: item.progressText,
+      );
+    }
   }
 
   /// 长按拖动后的回调：移动条目、重写本组 sortKey、记日志、落盘。
   void _reorder(int oldIndex, int newIndex) {
+    _clearArmed();
     // 搜索时拖动已禁用，这里拿到的一定是整个状态分组。
     final visible = _visible;
     final item = applyReorder(visible, oldIndex, newIndex, DateTime.now());
@@ -251,7 +340,10 @@ class _HomePageState extends State<HomePage> {
                             },
                           ),
                   ),
-                  onChanged: (v) => setState(() => _query = v),
+                  onChanged: (v) {
+                    _clearArmed();
+                    setState(() => _query = v);
+                  },
                   // 点到别处就取消选中状态（收起光标和键盘）。
                   onTapOutside: (_) =>
                       FocusManager.instance.primaryFocus?.unfocus(),
@@ -302,7 +394,17 @@ class _HomePageState extends State<HomePage> {
                       enabled: _query.trim().isEmpty,
                       child: Padding(
                         padding: const EdgeInsets.only(bottom: 8),
-                        child: _WorkCard(item: item),
+                        child: _WorkCard(
+                          item: item,
+                          armed: _armedId == item.id,
+                          onTap: () => _openEditor(existing: item),
+                          onTogglePin: item.status == WorkStatus.inProgress
+                              ? () => _togglePin(item)
+                              : null,
+                          onTapAdd: (item.total > 0 && item.current >= item.total)
+                              ? null
+                              : () => _onTapAdd(item),
+                        ),
                       ),
                     );
                   },
@@ -317,32 +419,63 @@ class _HomePageState extends State<HomePage> {
       child: FilterChip(
         label: Text(label),
         selected: selected,
-        onSelected: (_) => setState(() => _filter = status),
+        onSelected: (_) {
+          _clearArmed();
+          setState(() => _filter = status);
+        },
       ),
     );
   }
 }
 
 class _WorkCard extends StatelessWidget {
-  const _WorkCard({required this.item});
+  const _WorkCard({
+    required this.item,
+    required this.armed,
+    required this.onTap,
+    required this.onTogglePin,
+    required this.onTapAdd,
+  });
 
   final WorkItem item;
+  final bool armed;
+  final VoidCallback onTap;
+  final VoidCallback? onTogglePin;
+  final VoidCallback? onTapAdd;
+
+  // 置顶卡片配色（克制暖杏金，与普通白底卡片清晰区分且不刺眼）。
+  static const _pinCardBg = Color(0xFFFAF1E2);
+  static const _pinBorder = Color(0xFFE4C89B);
+  static const _pinTitle = Color(0xFF2A2116);
+  static const _pinSub = Color(0xFF6A5842);
+  static const _pinIcon = Color(0xFFB0731E);
+  static const _pinProgress = Color(0xFFC6862A);
+  static const _pinTrack = Color(0xFFEAD8BC);
+  static const _pinTonalBg = Color(0xFFEDD9BA);
+  static const _pinTonalFg = Color(0xFF5C3B0B);
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final fraction = item.fraction;
     final finished = item.status == WorkStatus.finished;
+    final isPinned = item.status == WorkStatus.inProgress && item.pinned;
 
     return Card(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
+      color: isPinned ? _pinCardBg : null,
+      elevation: isPinned ? 1 : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: isPinned
+            ? const BorderSide(color: _pinBorder, width: 1)
+            : BorderSide.none,
+      ),
       child: InkWell(
-        onTap: () => context
-            .findAncestorStateOfType<_HomePageState>()
-            ?._openEditor(existing: item),
+        onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+          padding: const EdgeInsets.fromLTRB(16, 12, 10, 12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -353,12 +486,28 @@ class _WorkCard extends StatelessWidget {
                       item.title,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                             fontWeight: FontWeight.w600,
+                            color: isPinned ? _pinTitle : null,
                             decoration:
                                 finished ? TextDecoration.lineThrough : null,
                           ),
                     ),
                   ),
-                  _StatusTag(status: item.status),
+                  if (onTogglePin != null)
+                    IconButton(
+                      tooltip: isPinned ? '取消置顶' : '置顶',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      icon: Icon(
+                        isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                        size: 19,
+                        color: isPinned ? _pinIcon : scheme.outline,
+                      ),
+                      onPressed: onTogglePin,
+                    ),
+                  const SizedBox(width: 2),
+                  _StatusTag(status: item.status, pinned: isPinned),
                 ],
               ),
               const SizedBox(height: 10),
@@ -370,7 +519,9 @@ class _WorkCard extends StatelessWidget {
                       children: [
                         Text(
                           item.progressText,
-                          style: Theme.of(context).textTheme.bodyMedium,
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                color: isPinned ? _pinSub : null,
+                              ),
                         ),
                         const SizedBox(height: 6),
                         ClipRRect(
@@ -378,28 +529,23 @@ class _WorkCard extends StatelessWidget {
                           child: LinearProgressIndicator(
                             value: fraction ?? 0,
                             minHeight: 6,
-                            backgroundColor: scheme.surfaceContainerHighest,
+                            color: isPinned ? _pinProgress : null,
+                            backgroundColor: isPinned
+                                ? _pinTrack
+                                : scheme.surfaceContainerHighest,
                           ),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  IconButton.filledTonal(
-                    tooltip: '-1',
-                    icon: const Icon(Icons.remove),
-                    onPressed: item.current <= 0
-                        ? null
-                        : () => context
-                            .findAncestorStateOfType<_HomePageState>()
-                            ?._bump(item, -1),
-                  ),
-                  IconButton.filledTonal(
-                    tooltip: '+1',
-                    icon: const Icon(Icons.add),
-                    onPressed: () => context
-                        .findAncestorStateOfType<_HomePageState>()
-                        ?._bump(item, 1),
+                  const SizedBox(width: 10),
+                  _ConfirmAddButton(
+                    armed: armed,
+                    accentColor: isPinned ? _pinIcon : scheme.primary,
+                    tonalBg: isPinned ? _pinTonalBg : scheme.secondaryContainer,
+                    tonalFg:
+                        isPinned ? _pinTonalFg : scheme.onSecondaryContainer,
+                    onPressed: onTapAdd,
                   ),
                 ],
               ),
@@ -411,18 +557,97 @@ class _WorkCard extends StatelessWidget {
   }
 }
 
-class _StatusTag extends StatelessWidget {
-  const _StatusTag({required this.status});
+/// "+1" 就地二次点击确认按钮（固定宽高，避免挤压左侧进度条）：
+/// 第一次点击变为实心高亮的「✓」，几秒内再点一次才生效。
+class _ConfirmAddButton extends StatelessWidget {
+  const _ConfirmAddButton({
+    required this.armed,
+    required this.accentColor,
+    required this.tonalBg,
+    required this.tonalFg,
+    required this.onPressed,
+  });
 
-  final WorkStatus status;
+  final bool armed;
+  final Color accentColor;
+  final Color tonalBg;
+  final Color tonalFg;
+  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final (color, bg) = switch (status) {
-      WorkStatus.inProgress => (Colors.teal.shade700, Colors.teal.shade50),
-      WorkStatus.paused => (Colors.orange.shade800, Colors.orange.shade50),
-      WorkStatus.finished => (Colors.green.shade800, Colors.green.shade50),
-    };
+    final enabled = onPressed != null;
+    final scheme = Theme.of(context).colorScheme;
+
+    final bgColor = !enabled
+        ? scheme.onSurface.withValues(alpha: 0.08)
+        : (armed ? accentColor : tonalBg);
+    final fgColor = !enabled
+        ? scheme.onSurface.withValues(alpha: 0.32)
+        : (armed ? Colors.white : tonalFg);
+
+    return Tooltip(
+      message: !enabled
+          ? '已完成'
+          : (armed ? '再次点击确认 +1' : '+1（需二次确认）'),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(20),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            width: 40,
+            height: 40,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: bgColor,
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 140),
+              child: Icon(
+                armed ? Icons.check_rounded : Icons.add,
+                key: ValueKey(armed),
+                size: 20,
+                color: fgColor,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StatusTag extends StatelessWidget {
+  const _StatusTag({required this.status, this.pinned = false});
+
+  final WorkStatus status;
+  final bool pinned;
+
+  @override
+  Widget build(BuildContext context) {
+    final (color, bg, label) = pinned
+        ? (Colors.white, const Color(0xFFC6862A), '置顶')
+        : switch (status) {
+            WorkStatus.inProgress => (
+                Colors.teal.shade700,
+                Colors.teal.shade50,
+                status.label,
+              ),
+            WorkStatus.paused => (
+                Colors.orange.shade800,
+                Colors.orange.shade50,
+                status.label,
+              ),
+            WorkStatus.finished => (
+                Colors.green.shade800,
+                Colors.green.shade50,
+                status.label,
+              ),
+          };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
@@ -430,8 +655,12 @@ class _StatusTag extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
-        status.label,
-        style: TextStyle(fontSize: 12, color: color),
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: pinned ? FontWeight.w600 : FontWeight.normal,
+          color: color,
+        ),
       ),
     );
   }

@@ -59,6 +59,25 @@ void main() {
       expect(applyReorder(list, -1, 0, now), isNull);
       expect(titles(list), ['A', 'B', 'C']);
     });
+
+    test('置顶与普通混排时：置顶优先，且拖动限制在各自区间内', () {
+      final list = [
+        WorkItem(title: 'P1', pinned: true, sortKey: 400),
+        WorkItem(title: 'P2', pinned: true, sortKey: 300),
+        WorkItem(title: 'N1', sortKey: 200),
+        WorkItem(title: 'N2', sortKey: 100),
+      ]..sort(compareWorkItems);
+
+      // 置顶项试图拖到普通区，限制在置顶区末尾
+      final movedPin = applyReorder(list, 0, 4, now);
+      expect(movedPin!.title, 'P1');
+      expect(titles(list), ['P2', 'P1', 'N1', 'N2']);
+
+      // 普通项试图拖到置顶区，限制在普通区首位
+      final movedNormal = applyReorder(list, 3, 0, now);
+      expect(movedNormal!.title, 'N2');
+      expect(titles(list), ['P2', 'P1', 'N2', 'N1']);
+    });
   });
 
   group('writeSortKeys', () {

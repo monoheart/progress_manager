@@ -27,10 +27,12 @@ class WorkItem {
     this.current = 0,
     this.total = 1,
     this.status = WorkStatus.inProgress,
+    bool pinned = false,
     DateTime? createdAt,
     DateTime? updatedAt,
     double? sortKey,
   })  : id = id ?? _newId(),
+        pinned = status == WorkStatus.inProgress && pinned,
         createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? DateTime.now(),
         sortKey = sortKey ??
@@ -41,6 +43,9 @@ class WorkItem {
   double current;
   double total;
   WorkStatus status;
+
+  /// 是否置顶：仅对「进行中」作品有效，列表内排在最前并以不同颜色高亮。
+  bool pinned;
 
   /// 创建时间：仅作记录，也是旧数据 sortKey 的回落来源。
   DateTime createdAt;
@@ -89,6 +94,7 @@ class WorkItem {
         'current': current,
         'total': total,
         'status': status.name,
+        'pinned': pinned,
         'createdAt': createdAt.toIso8601String(),
         'updatedAt': updatedAt.toIso8601String(),
         'sortKey': sortKey,
@@ -102,12 +108,15 @@ class WorkItem {
     // 等价于旧版"创建时间倒序"，导入后顺序不变。
     final legacySort =
         (createdAt ?? updatedAt)?.millisecondsSinceEpoch.toDouble();
+    final status = WorkStatus.fromName(json['status'] as String?);
     return WorkItem(
       id: json['id'] as String?,
       title: json['title'] as String? ?? '',
       current: (json['current'] as num?)?.toDouble() ?? 0,
       total: (json['total'] as num?)?.toDouble() ?? 0,
-      status: WorkStatus.fromName(json['status'] as String?),
+      status: status,
+      pinned: (json['pinned'] as bool? ?? false) &&
+          status == WorkStatus.inProgress,
       createdAt: createdAt ?? updatedAt,
       updatedAt: updatedAt,
       sortKey: (json['sortKey'] as num?)?.toDouble() ?? legacySort,

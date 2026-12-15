@@ -113,6 +113,24 @@ void main() {
           DateTime.parse('2026-09-01T12:00:00').millisecondsSinceEpoch
               .toDouble());
     });
+
+    test('置顶、取消置顶与完成后自动取消置顶的日志回放', () {
+      final items = importFromLogLines([
+        '2026-09-01 10:00:00  创建了《甲》1 / 3',
+        '2026-09-01 10:01:00  创建了《乙》1 / 3',
+        '2026-09-01 10:02:00  置顶了《甲》',
+        '2026-09-01 10:03:00  编辑了《乙》：置顶',
+        '2026-09-01 10:04:00  取消置顶了《乙》',
+        '2026-09-01 10:05:00  在《甲》上标记了进度 3 / 3，状态变为已完成',
+      ]);
+
+      final jia = items.firstWhere((e) => e.title == '甲');
+      final yi = items.firstWhere((e) => e.title == '乙');
+      expect(jia.status, WorkStatus.finished);
+      expect(jia.pinned, isFalse);
+      expect(yi.status, WorkStatus.inProgress);
+      expect(yi.pinned, isFalse);
+    });
   });
 
   group('docx 读取（导出→导入 互通）', () {

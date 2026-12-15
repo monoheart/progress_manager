@@ -22,6 +22,7 @@ class _EditPageState extends State<EditPage> {
   late final TextEditingController _current;
   late final TextEditingController _total;
   late WorkStatus _status;
+  late bool _pinned;
 
   @override
   void initState() {
@@ -31,6 +32,7 @@ class _EditPageState extends State<EditPage> {
     _current = TextEditingController(text: _num(item?.current ?? 0));
     _total = TextEditingController(text: _num(item?.total ?? 1));
     _status = item?.status ?? WorkStatus.inProgress;
+    _pinned = _status == WorkStatus.inProgress && (item?.pinned ?? false);
   }
 
   @override
@@ -73,6 +75,7 @@ class _EditPageState extends State<EditPage> {
     var total = _parse(_total) ?? 1; // 校验已保证 > 0，这里只是兜底。
     if (current > total) total = current;
 
+    final pinned = _status == WorkStatus.inProgress && _pinned;
     final existing = widget.item;
     final item = existing != null
         ? (existing
@@ -80,12 +83,14 @@ class _EditPageState extends State<EditPage> {
           ..current = current
           ..total = total
           ..status = _status
+          ..pinned = pinned
           ..updatedAt = DateTime.now())
         : WorkItem(
             title: _title.text.trim(),
             current: current,
             total: total,
             status: _status,
+            pinned: pinned,
           );
     Navigator.pop(context, (item: item, delete: false));
   }
@@ -151,9 +156,23 @@ class _EditPageState extends State<EditPage> {
                     for (final s in WorkStatus.values)
                       DropdownMenuItem(value: s, child: Text(s.label)),
                   ],
-                  onChanged: (v) =>
-                      setState(() => _status = v ?? WorkStatus.inProgress),
+                  onChanged: (v) => setState(() {
+                    _status = v ?? WorkStatus.inProgress;
+                    if (_status != WorkStatus.inProgress) {
+                      _pinned = false;
+                    }
+                  }),
                 ),
+                if (_status == WorkStatus.inProgress) ...[
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('置顶'),
+                    subtitle: const Text('固定在「进行中」顶部并高亮区分'),
+                    value: _pinned,
+                    onChanged: (v) => setState(() => _pinned = v),
+                  ),
+                ],
               ],
             ),
           ),

@@ -1,7 +1,13 @@
 package com.monoheart.progress_manager
 
+import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -11,6 +17,79 @@ class MainActivity : FlutterActivity() {
     private val saveRequestCode = 4901
     private var pendingResult: MethodChannel.Result? = null
     private var pendingBytes: ByteArray? = null
+
+    private var displayManager: DisplayManager? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            applyHighRefreshRate()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applyHighRefreshRate()
+        displayManager = (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.also {
+            it.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 荣耀 MagicOS / ColorOS / MIUI 等系统从后台切回时可能重置刷新率，恢复时重新申请。
+        applyHighRefreshRate()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyHighRefreshRate()
+        }
+    }
+
+    override fun onDestroy() {
+        displayManager?.unregisterDisplayListener(displayListener)
+        displayManager = null
+        super.onDestroy()
+    }
+
+    /// 适配荣耀、华为、小米、OPPO/一加、vivo、三星、Pixel 等机型的高刷屏幕（90/120/144Hz）：
+    /// 保持当前物理分辨率不变，选择该分辨率下刷新率最高的 Display.Mode，
+    /// 并同时设置 preferredDisplayModeId 与 preferredRefreshRate。
+    private fun applyHighRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val currentDisplay = resolveDisplay() ?: return
+        val supportedModes = currentDisplay.supportedModes
+        if (supportedModes.isNullOrEmpty()) return
+
+        val currentMode = currentDisplay.mode
+        val sameResModes = supportedModes.filter {
+            it.physicalWidth == currentMode.physicalWidth &&
+                it.physicalHeight == currentMode.physicalHeight
+        }
+        val candidates = if (sameResModes.isNotEmpty()) sameResModes else supportedModes.toList()
+        val bestMode = candidates.maxByOrNull { it.refreshRate } ?: return
+
+        val params = window.attributes
+        if (params.preferredDisplayModeId != bestMode.modeId ||
+            params.preferredRefreshRate != bestMode.refreshRate
+        ) {
+            params.preferredDisplayModeId = bestMode.modeId
+            params.preferredRefreshRate = bestMode.refreshRate
+            window.attributes = params
+        }
+    }
+
+    private fun resolveDisplay(): Display? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.let { return it }
+        }
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        dm?.getDisplay(Display.DEFAULT_DISPLAY)?.let { return it }
+        @Suppress("DEPRECATION")
+        return windowManager.defaultDisplay
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)

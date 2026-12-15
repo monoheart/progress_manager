@@ -112,6 +112,22 @@ void main() {
       expect(WorkItem(title: '新').total, 1);
       expect(WorkItem(title: '旧', total: 0).fraction, isNull);
     });
+
+    test('pinned 往返保持，且仅进行中有效（旧数据默认 false）', () {
+      final pinned = WorkItem(title: '置顶剧', pinned: true);
+      expect(pinned.pinned, isTrue);
+      expect(WorkItem.fromJson(pinned.toJson()).pinned, isTrue);
+
+      final finished = WorkItem(
+        title: '完结剧',
+        status: WorkStatus.finished,
+        pinned: true,
+      );
+      expect(finished.pinned, isFalse);
+
+      final legacy = WorkItem.fromJson({'title': '旧数据'});
+      expect(legacy.pinned, isFalse);
+    });
   });
 
   group('LogEntry', () {

@@ -19,6 +19,8 @@ List<WorkItem> importFromLogLines(Iterable<String> lines) {
   final deleteRe = RegExp(r'^删除了《(.+?)》（当时 [^）]*）$');
   final editRe = RegExp(r'^编辑了《(.+?)》：(.*)$');
   final moveRe = RegExp(r'^调整了《(.+?)》的顺序：第 (\d+) 位（状态 (.+?)）$');
+  final pinRe = RegExp(r'^置顶了《(.+?)》$');
+  final unpinRe = RegExp(r'^取消置顶了《(.+?)》$');
 
   for (final raw in lines) {
     final line = lineRe.firstMatch(raw.trim());
@@ -52,10 +54,12 @@ List<WorkItem> importFromLogLines(Iterable<String> lines) {
       final note = _status(bump.group(4));
       if (note != null) {
         item.status = note;
+        if (note != WorkStatus.inProgress) item.pinned = false;
         // 状态变了 → 跳到新分组顶部（与首页 _bump 行为一致）。
         item.sortKey = time.millisecondsSinceEpoch.toDouble();
       } else if (item.total > 0 && current >= item.total) {
         item.status = WorkStatus.finished;
+        item.pinned = false;
         item.sortKey = time.millisecondsSinceEpoch.toDouble();
       }
       continue;
@@ -79,6 +83,27 @@ List<WorkItem> importFromLogLines(Iterable<String> lines) {
       final item = _findByTitle(items, move.group(1)!);
       if (item != null) {
         _applyMove(items, item, int.parse(move.group(2)!), time);
+      }
+      continue;
+    }
+
+    final pin = pinRe.firstMatch(message);
+    if (pin != null) {
+      final item = _findByTitle(items, pin.group(1)!);
+      if (item != null && item.status == WorkStatus.inProgress) {
+        item.pinned = true;
+        item.updatedAt = time;
+        item.sortKey = time.millisecondsSinceEpoch.toDouble();
+      }
+      continue;
+    }
+
+    final unpin = unpinRe.firstMatch(message);
+    if (unpin != null) {
+      final item = _findByTitle(items, unpin.group(1)!);
+      if (item != null) {
+        item.pinned = false;
+        item.updatedAt = time;
       }
       continue;
     }
@@ -115,14 +140,22 @@ void _applyEdit(
     if (item.total > 0 && item.current > item.total) item.current = item.total;
   }
 
-  final status = RegExp(r'状态 (.+?) → (.+)$').firstMatch(rest);
+  final status = RegExp(r'状态 (.+?) → ([^，]+)').firstMatch(rest);
   if (status != null) {
     final next = _status(status.group(2));
     if (next != null && next != item.status) {
       item.status = next;
+      if (next != WorkStatus.inProgress) item.pinned = false;
       // 状态变更 → 跳到新分组顶部（与首页编辑保存的行为一致）。
       item.sortKey = time.millisecondsSinceEpoch.toDouble();
     }
+  }
+
+  final segments = rest.split('，').map((s) => s.trim()).toList();
+  if (segments.contains('取消置顶')) {
+    item.pinned = false;
+  } else if (segments.contains('置顶') && item.status == WorkStatus.inProgress) {
+    item.pinned = true;
   }
 
   item.updatedAt = time;
@@ -140,10 +173,18 @@ WorkItem? _findByTitle(List<WorkItem> items, String title) {
 void _applyMove(
     List<WorkItem> items, WorkItem item, int position, DateTime time) {
   final group = items.where((e) => e.status == item.status).toList()
-    ..sort((a, b) => b.sortKey.compareTo(a.sortKey));
+    ..sort(compareWorkItems);
   var target = position - 1;
   if (target < 0) target = 0;
   if (target >= group.length) target = group.length - 1;
+  final pinnedCount = group.where((e) => e.pinned).length;
+  if (pinnedCount > 0 && pinnedCount < group.length) {
+    if (item.pinned) {
+      if (target >= pinnedCount) target = pinnedCount - 1;
+    } else {
+      if (target < pinnedCount) target = pinnedCount;
+    }
+  }
   group.remove(item);
   group.insert(target, item);
   writeSortKeys(group, time);
